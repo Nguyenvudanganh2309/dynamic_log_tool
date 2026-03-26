@@ -1,11 +1,11 @@
 """
-check_log_tool_v2.py
+check_log_tool_v3.py
 ─────────────────────────────────────────────────────────────────────
 Tool kiểm tra fail log Apple Watch factory (DFU / Burn-In)
 
 Cách dùng:
   1. Chỉnh phần CONFIG bên dưới
-  2. python check_log_tool_v2.py
+  2. python check_log_tool_v3.py
 
 Khi gặp EC/Station chưa có rule → ghi "Need to check more" vào Excel
 Để thêm rule mới → tìm EC_ROUTING bên dưới và thêm vào
@@ -43,40 +43,57 @@ RAW_COOKIE = """accn01=LI0rFMyKxFL6LUwdkBJgQC7b7vcAA8RSedAj2A==; maintenance_mod
 # EC ROUTING TABLE — thêm rule mới tại đây khi gặp EC chưa có
 # ═══════════════════════════════════════════════════════════════════
 #
-# keywords : list từ khóa cần match trong EC string (case-insensitive)
+# keywords : list từ khóa cần match trong ErrorCode (case-insensitive)
 # station  : "DFU" | "BURNIN" | "ANY"
 # log      : "restore_host" | "smokey" | "uart_kis"
 #
 EC_ROUTING: List[Dict] = [
     # ── Restore / DFU ────────────────────────────────────────────────
-    {"keywords": ["soc restore"],                               "station": "ANY",    "log": "restore_host"},
+    {"keywords": ["soc restore"],
+     "station": "ANY",    "log": "restore_host"},
 
     # ── RF Baseband — BURNIN (smokey) ────────────────────────────────
     {"keywords": ["molotov", "gpio22", "gpio17",
                   "baseband_smtqt", "bbsim", "bbloadfw",
-                  "parse_bbsim", "parse_bbloadfw"],             "station": "BURNIN", "log": "smokey"},
-    {"keywords": ["bblib"],                                     "station": "BURNIN", "log": "smokey"},
+                  "parse_bbsim", "parse_bbloadfw"],
+     "station": "BURNIN", "log": "smokey"},
+
+    {"keywords": ["bblib"],
+     "station": "BURNIN", "log": "smokey"},
 
     # ── RF Baseband — DFU/ANY (uart_kis) ─────────────────────────────
     {"keywords": ["bbsmtqt", "bbdfu", "sedumpaclog",
-                  "stark", "disableeusb", "setdutcommpath"],    "station": "ANY",    "log": "uart_kis"},
+                  "stark", "disableeusb", "setdutcommpath"],
+     "station": "ANY",    "log": "uart_kis"},
 
     # ── Power / ADC / PMU — BURNIN (smokey) ──────────────────────────
     {"keywords": ["state_systemactive", "currentcheck",
                   "parsenum", "ibat", "ibuck", "ildo",
-                  "appmux_gpio", "pmu"],                        "station": "BURNIN", "log": "smokey"},
+                  "appmux_gpio", "pmu"],
+     "station": "BURNIN", "log": "smokey"},
 
     # ── Power / ADC / PMU — DFU (uart_kis) ───────────────────────────
     {"keywords": ["state_systemactive", "currentcheck",
                   "parsenum", "ibat", "ibuck", "ildo",
-                  "appmux_gpio", "pmu"],                        "station": "DFU",    "log": "uart_kis"},
+                  "appmux_gpio", "pmu"],
+     "station": "DFU",    "log": "uart_kis"},
 
     # ── SOC CrackDetect / GPIO (BURNIN, uart_kis) ────────────────────
-    {"keywords": ["crackdetect", "socgpio"],                    "station": "BURNIN", "log": "uart_kis"},
+    {"keywords": ["crackdetect", "socgpio"],
+     "station": "BURNIN", "log": "uart_kis"},
 
     # ── Attribute (generic) ───────────────────────────────────────────
-    {"keywords": ["attribute"],                                 "station": "ANY",    "log": "uart_kis"},
+    {"keywords": ["attribute"],
+     "station": "ANY",    "log": "uart_kis"},
 ]
+
+# Fallback chain khi log chính không có trong zip
+# smokey không có → thử restore_host → uart_kis
+# restore_host không có → thử uart_kis
+LOG_FALLBACK: Dict[str, List[str]] = {
+    "smokey":        ["restore_host", "uart_kis"],
+    "restore_host":  ["uart_kis"],
+}
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -112,7 +129,11 @@ class MolotovResult:
 # ═══════════════════════════════════════════════════════════════════
 
 def parse_dcsd_log(log_content: str, sn: str, log_file: str) -> Optional[DCSDResult]:
-    """Tìm từ dưới lên anchor 'Restore completed', extract checkpoint + failure depths."""
+    """
+    Tìm từ dưới lên anchor 'Restore completed, status:'.
+    Extract: status_code, checkpoint fingerprint, elapsed time, failure depths.
+    Returns None nếu không tìm thấy anchor (log là PASS hoặc không đúng format).
+    """
     lines = log_content.splitlines()
 
     anchor_idx = None
@@ -128,8 +149,8 @@ def parse_dcsd_log(log_content: str, sn: str, log_file: str) -> Optional[DCSDRes
     m = re.search(r"Restore completed, status:\s*(-?\d+)", anchor_line)
     status_code = m.group(1) if m else "unknown"
 
-    checkpoint   = "unknown"
-    elapsed_sec  = "unknown"
+    checkpoint     = "unknown"
+    elapsed_sec    = "unknown"
     failure_depths = []
 
     for line in lines[anchor_idx: anchor_idx + 30]:
@@ -146,14 +167,14 @@ def parse_dcsd_log(log_content: str, sn: str, log_file: str) -> Optional[DCSDRes
             if m:
                 failure_depths.append({
                     "depth": int(m.group(1)),
-                    "code": m.group(2),
+                    "code":  m.group(2),
                     "error": m.group(3).strip()
                 })
 
     root_code  = "unknown"
     root_error = "unknown"
     if failure_depths:
-        deepest    = max(failure_depths, key=lambda x: x["depth"])
+        deepest   = max(failure_depths, key=lambda x: x["depth"])
         root_code  = deepest["code"]
         root_error = deepest["error"]
 
@@ -167,7 +188,11 @@ def parse_dcsd_log(log_content: str, sn: str, log_file: str) -> Optional[DCSDRes
 
 
 def parse_molotov_log(log_content: str, sn: str, log_file: str) -> Optional[MolotovResult]:
-    """Tìm từ dưới lên 'SmokeyResults:', extract platform + test type + error."""
+    """
+    Tìm từ dưới lên 'SmokeyResults:'.
+    Extract: platform, build từ header, node_name / test_type / error_detail từ SmokeyResults line.
+    Returns None nếu không có SmokeyResults (log là PASS).
+    """
     lines = log_content.splitlines()
 
     platform = "unknown"
@@ -212,13 +237,19 @@ def parse_molotov_log(log_content: str, sn: str, log_file: str) -> Optional[Molo
 
 def get_dcsd_detail(log_content: str, checkpoint: str) -> dict:
     """
-    Tìm block checkpoint fail:
-      BEGIN : 'Started checkpoint id: 0x{CP}' hoặc 'CHECKPOINT BEGIN: ...{CP}'
-      END   : 'CHECKPOINT FAILURE:...{CP}'
-    Extract inline errors từ FAILURE line + [ERR] lines trong block.
+    Tìm block checkpoint fail trong restore_host log:
+      BEGIN : dòng 'Started checkpoint id: 0x{CP}' hoặc 'CHECKPOINT BEGIN:...{CP}'
+      END   : dòng 'CHECKPOINT FAILURE:...{CP}'
+
+    Từ block đó extract:
+      - checkpoint_name    : tên step (await_update_se, fuse_baseband, ...)
+      - inline_errors      : errors nhúng trực tiếp trong FAILURE line — [N]D(msg)
+      - key_errors         : [ERR] / CFError lines trong block — deduplicated
+      - restore_step_error : dòng restore-step-error nếu có
+      - detail_confidence  : HIGH nếu tìm được block, LOW nếu fallback
     """
-    cp     = checkpoint.replace(".FFFF", "").upper()
-    cp_hex = f"0x{cp}"
+    cp     = checkpoint.replace(".FFFF", "").upper()   # "132F"
+    cp_hex = f"0x{cp}"                                  # "0x132F"
     lines  = log_content.splitlines()
 
     begin_idx   = None
@@ -232,7 +263,7 @@ def get_dcsd_detail(log_content: str, checkpoint: str) -> dict:
             elif "CHECKPOINT FAILURE" in upper:
                 failure_idx = i
 
-    # Fallback nếu không tìm được block boundary
+    # Fallback: không tìm được block → scan [ERR] / CFError gần cuối log
     if begin_idx is None or failure_idx is None:
         key_errors = []
         for line in reversed(lines):
@@ -241,16 +272,16 @@ def get_dcsd_detail(log_content: str, checkpoint: str) -> dict:
             if len(key_errors) >= 10:
                 break
         return {
-            "checkpoint_name": "unknown",
-            "begin_line": None,
-            "failure_line": None,
-            "inline_errors": [],
-            "key_errors": list(reversed(key_errors)),
+            "checkpoint_name":    "unknown",
+            "begin_line":         None,
+            "failure_line":       None,
+            "inline_errors":      [],
+            "key_errors":         list(reversed(key_errors)),
             "restore_step_error": None,
-            "detail_confidence": "LOW"
+            "detail_confidence":  "LOW",
         }
 
-    # Checkpoint name
+    # Extract checkpoint name từ begin line
     cp_name = "unknown"
     m = re.search(r"\[0x[0-9A-Fa-f]+\]\s+(\w+)", lines[begin_idx])
     if not m:
@@ -259,15 +290,18 @@ def get_dcsd_detail(log_content: str, checkpoint: str) -> dict:
         cp_name = m.group(1)
 
     failure_line  = lines[failure_idx].strip()
+
+    # Inline errors: pattern [N]D(msg) hoặc [N]LD(msg) trong FAILURE line
     inline_errors = re.findall(r"\[\d+\]L?D\(([^)]+)\)", failure_line)
 
+    # restore-step-error trong 10 dòng sau failure
     restore_step_error = None
     for line in lines[failure_idx: failure_idx + 10]:
         if "restore-step-error" in line:
             restore_step_error = line.strip()
             break
 
-    # [ERR] lines trong block — deduplicated
+    # [ERR] / CFError lines trong block — deduplicated
     block      = lines[begin_idx: failure_idx + 1]
     key_errors = []
     seen       = set()
@@ -282,36 +316,74 @@ def get_dcsd_detail(log_content: str, checkpoint: str) -> dict:
     confidence = "HIGH" if (key_errors or inline_errors) else "LOW"
 
     return {
-        "checkpoint_name":   cp_name,
-        "begin_line":        lines[begin_idx].strip(),
-        "failure_line":      failure_line,
-        "inline_errors":     inline_errors,
-        "key_errors":        key_errors[:15],
+        "checkpoint_name":    cp_name,
+        "begin_line":         lines[begin_idx].strip(),
+        "failure_line":       failure_line,
+        "inline_errors":      inline_errors,
+        "key_errors":         key_errors[:15],
         "restore_step_error": restore_step_error,
-        "detail_confidence": confidence
+        "detail_confidence":  confidence,
     }
+
+
+def _parse_rffe_device_table(lines: list, header_idx: int) -> list:
+    """
+    Parse bảng device sau dòng header 'Devices Missing/Matched/...'
+    Format: [BBLOG]: addr   pid    name    manufacturer   revid  optional
+    Trả về list tên IC (name column), bỏ qua dòng '-' (unknown name).
+    Dừng khi gặp dòng trống hoặc header khác.
+    """
+    devices = []
+    # Bỏ qua dòng header (addr pid...) và dòng ---
+    for line in lines[header_idx + 1:]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("[BBLOG]: -"):
+            # Dòng trống hoặc bắt đầu section mới
+            if not stripped:
+                break
+            continue
+        if "[BBLOG]:" not in stripped:
+            break
+        # Parse: [BBLOG]: addr   pid    name   manufacturer   ...
+        # Bỏ prefix [BBLOG]:
+        content = re.sub(r"^\[BBLOG\]:\s*", "", stripped)
+        parts   = content.split()
+        # parts[0]=addr, parts[1]=pid, parts[2]=name hoặc '-'
+        if len(parts) >= 3 and parts[2] != "-":
+            devices.append(parts[2])
+    return devices
 
 
 def get_molotov_detail(log_content: str, test_type: str) -> dict:
     """
-    Tìm block test fail:
+    Tìm block test fail trong Smokey log:
       BEGIN : '[BBMTE]: Using N loops for {test_type}'
       END   : '[BBMTE]: {test_type} finished with result false'
-    Extract [ERR] lines + PCIE registers trong block.
+
+    Extract thông minh theo test_type:
+      bbrffe  → parse bảng 'Devices Missing' → list tên IC bị missing
+      bbrtrans → PCIE timeout + register dump
+      other   → [ERR] lines
+
+    Trả về:
+      - missing_devices : list IC missing (chỉ có với bbrffe)
+      - key_errors      : [ERR] + PCIE lines
+      - dfu_result      : dòng dfu results nếu có
+      - duration_sec    : thời gian test
     """
     lines     = log_content.splitlines()
     begin_idx = None
     end_idx   = None
 
     for i, line in enumerate(lines):
-        if f"[BBMTE]: Using" in line and f"for {test_type}" in line:
+        if "[BBMTE]: Using" in line and f"for {test_type}" in line:
             begin_idx = i
         elif f"[BBMTE]: {test_type} finished with result false" in line:
             end_idx = i
             break
 
+    # Fallback nếu không tìm được block boundary
     if begin_idx is None or end_idx is None:
-        # Fallback: [ERR] lines gần SmokeyResults
         smokey_idx = None
         for i in range(len(lines) - 1, -1, -1):
             if "SmokeyResults:" in lines[i]:
@@ -323,9 +395,12 @@ def get_molotov_detail(log_content: str, test_type: str) -> dict:
                 if "[ERR]" in line:
                     key_errors.append(line.strip())
         return {
-            "begin_line": None, "end_line": None,
-            "key_errors": key_errors[-10:],
-            "dfu_result": None, "duration_sec": None
+            "begin_line":     None,
+            "end_line":       None,
+            "missing_devices": [],
+            "key_errors":     key_errors[-10:],
+            "dfu_result":     None,
+            "duration_sec":   None,
         }
 
     begin_line = lines[begin_idx].strip()
@@ -334,7 +409,48 @@ def get_molotov_detail(log_content: str, test_type: str) -> dict:
     m = re.search(r"finished with result \w+ , ([\d.]+)s", end_line)
     duration_sec = m.group(1) if m else None
 
-    block      = lines[begin_idx: end_idx + 1]
+    block = lines[begin_idx: end_idx + 1]
+
+    # ── bbrffe: parse bảng Devices Missing ───────────────────────────
+    # Chỉ parse section có header chứa "Devices Missing"
+    # (Transceiver: Devices Missing, Baseband: Devices Missing...)
+    # Bỏ qua: Devices Expected, Devices Scanned, Devices Matched, SuBus:...
+    missing_devices = []
+    if test_type == "bbrffe":
+        for i, line in enumerate(block):
+            if "[BBLOG]:" not in line:
+                continue
+            content = re.sub(r"^\[BBLOG\]:\s*", "", line.strip())
+            if "Devices Missing" not in content:
+                continue
+            # Tìm dòng --- (bắt đầu data)
+            table_start = None
+            for j in range(i + 1, min(i + 5, len(block))):
+                if "---" in block[j]:
+                    table_start = j + 1
+                    break
+            if table_start is None:
+                continue
+            # Parse từng dòng — dừng ngay khi gặp dòng trống (kể cả [BBLOG]: rỗng)
+            for device_line in block[table_start:]:
+                s = device_line.strip()
+                if not s:
+                    break
+                if "[BBLOG]:" not in s:
+                    break
+                # Bỏ prefix [BBLOG]: rồi check content thực sự có gì không
+                content = re.sub(r"^\[BBLOG\]:\s*", "", s)
+                if not content:
+                    break   # dòng [BBLOG]: rỗng = hết bảng
+                row = content.split()
+                # row: addr  pid  name  manufacturer...
+                if (len(row) >= 3
+                        and re.match(r"\d+:\d+", row[0])
+                        and row[2] != "-"
+                        and row[2] not in missing_devices):
+                    missing_devices.append(row[2])
+
+    # ── [ERR] lines + PCIE registers (dùng cho bbrtrans và các loại khác) ──
     key_errors = []
     seen       = set()
     for line in block:
@@ -347,6 +463,7 @@ def get_molotov_detail(log_content: str, test_type: str) -> dict:
         elif any(x in stripped for x in ["APCIE_CONFIG", "PCIELINT", "LINKSTS", "bb_perst"]):
             key_errors.append(stripped)
 
+    # dfu_result line
     dfu_result = None
     for line in reversed(block):
         if "dfu results:" in line and test_type in line:
@@ -354,54 +471,51 @@ def get_molotov_detail(log_content: str, test_type: str) -> dict:
             break
 
     return {
-        "begin_line":  begin_line,
-        "end_line":    end_line,
-        "key_errors":  key_errors[:20],
-        "dfu_result":  dfu_result,
-        "duration_sec": duration_sec
+        "begin_line":      begin_line,
+        "end_line":        end_line,
+        "missing_devices": missing_devices,
+        "key_errors":      key_errors[:20],
+        "dfu_result":      dfu_result,
+        "duration_sec":    duration_sec,
     }
 
 
-# ═══════════════════════════════════════════════════════════════════
-# PARSER — uart_kis (extended)
-# ═══════════════════════════════════════════════════════════════════
-
-def parse_uart_kis_extended(content: str, ec_lower: str) -> dict:
+def parse_uart_kis(content: str, ec_lower: str) -> dict:
     """
-    Parse uart_kis.log thông minh theo loại EC:
-      - BBMTE  : bbsmtqt, bbdfu, sedumpaclog, crackdetect  → tìm [BBMTE]:...FAIL / smtqt results:...fail
-      - Stark  : stark, disableeusb                         → tìm ERROR:...stark
-      - Power  : ibat, ibuck, ildo, appmux_gpio, pmu, state_systemactive, currentcheck, parsenum
-                                                             → tìm BIST ADC readings
-      - Generic: fallback tìm từ khóa chung
-    Trả về dict: result, detail, confidence
+    Parse uart_kis.log theo loại EC:
+      BBMTE   : bbsmtqt, bbdfu, sedumpaclog, crackdetect, socgpio, bbsim, bbloadfw
+                → tìm [BBMTE]:...FAIL hoặc smtqt results:...fail
+      Stark   : stark, disableeusb, setdutcommpath
+                → tìm dòng ERROR: chứa Stark pattern
+      Power   : ibat, ibuck, ildo, appmux_gpio, pmu, state_systemactive, currentcheck, parsenum
+                → tìm BIST / ADC reading của channel tương ứng
+      Generic : fallback tìm keyword chung từ dưới lên
     """
     lines = content.splitlines()
 
-    # ── BBMTE / Baseband type ───────────────────────────────────────
+    # ── BBMTE / Baseband ────────────────────────────────────────────
     if any(k in ec_lower for k in ["bbsmtqt", "bbdfu", "sedumpaclog", "crackdetect",
                                     "socgpio", "baseband_smtqt", "bbsim", "bbloadfw"]):
         fail_lines = []
-        for l in lines:
-            stripped = l.strip()
-            if ("[BBMTE]:" in stripped and " FAIL" in stripped
-                    and "finished with result false" not in stripped):
-                fail_lines.append(stripped)
-            elif "smtqt results:" in stripped.lower() and " fail" in stripped.lower():
-                fail_lines.append(stripped)
-            elif ("ERROR: Not Ready:" in stripped and
-                  any(k in stripped for k in ["Firmware has not been loaded",
-                                              "Failed to send ping", "BasebandTest Failed"])):
-                fail_lines.append(stripped)
-            elif ("ERROR: Not Found:" in stripped and "stark" in stripped.lower()):
-                fail_lines.append(stripped)
+        for line in lines:
+            s = line.strip()
+            if "[BBMTE]:" in s and " FAIL" in s and "finished with result false" not in s:
+                fail_lines.append(s)
+            elif "smtqt results:" in s.lower() and " fail" in s.lower():
+                fail_lines.append(s)
+            elif ("ERROR: Not Ready:" in s and
+                  any(p in s for p in ["Firmware has not been loaded",
+                                       "Failed to send ping", "BasebandTest Failed"])):
+                fail_lines.append(s)
+            elif "ERROR: Not Found:" in s and "stark" in s.lower():
+                fail_lines.append(s)
+
         if fail_lines:
-            # Deduplicate giữ thứ tự
-            seen_keys, deduped = set(), []
+            seen, deduped = set(), []
             for l in fail_lines:
                 k = re.sub(r"\d+", "N", l)[:100]
-                if k not in seen_keys:
-                    seen_keys.add(k)
+                if k not in seen:
+                    seen.add(k)
                     deduped.append(l)
             return {
                 "result":     deduped[-1][:200],
@@ -410,22 +524,21 @@ def parse_uart_kis_extended(content: str, ec_lower: str) -> dict:
             }
         return {"result": "uart_kis: no BBMTE FAIL line found", "detail": "", "confidence": "LOW"}
 
-    # ── Stark / DisableEUSB type ────────────────────────────────────
+    # ── Stark / DisableEUSB ─────────────────────────────────────────
     if any(k in ec_lower for k in ["stark", "disableeusb", "setdutcommpath"]):
-        stark_errs = []
-        # Stark error lines do NOT contain "stark" keyword — match by known message patterns
         STARK_PATTERNS = [
             "Command operation Failed!!",
             "ParseOptions Failed!!",
             "Failed to find a particular variable for a match value",
             "Error Starting Stark",
             "No stark nodes found",
-            "stark",          # fallback: newer FW may include keyword
+            "stark",
         ]
-        for l in lines:
-            stripped = l.strip()
-            if stripped.startswith("ERROR:") and any(p in stripped for p in STARK_PATTERNS):
-                stark_errs.append(stripped)
+        stark_errs = []
+        for line in lines:
+            s = line.strip()
+            if s.startswith("ERROR:") and any(p in s for p in STARK_PATTERNS):
+                stark_errs.append(s)
         if stark_errs:
             return {
                 "result":     stark_errs[-1][:200],
@@ -434,26 +547,23 @@ def parse_uart_kis_extended(content: str, ec_lower: str) -> dict:
             }
         return {"result": "uart_kis: no Stark error found", "detail": "", "confidence": "LOW"}
 
-    # ── Power / ADC / PMU type ──────────────────────────────────────
+    # ── Power / ADC / PMU ───────────────────────────────────────────
     if any(k in ec_lower for k in ["state_systemactive", "currentcheck", "parsenum",
                                     "ibat", "ibuck", "ildo", "appmux_gpio", "pmu"]):
-        # Tìm tên channel từ EC (e.g. "ibuck9" từ "adc_parseNumber_active_adc_ibuck9")
-        # ibat_pmu → base key "ibat" (log shows "ibat_out" not "ibat_pmu")
         m = re.search(r"(ibat|ibuck\d+|ildo\d+|appmux_gpio\d+|appmux_[\w]+|ldo\d+)", ec_lower)
         key_ch = m.group(1) if m else None
 
         bist_lines = []
-        for l in lines:
-            stripped = l.strip()
-            if ("BIST " in stripped or "ADC Channel" in stripped or
-                    (key_ch and key_ch in stripped.lower() and "mA" in stripped)):
-                bist_lines.append(stripped)
+        for line in lines:
+            s = line.strip()
+            if ("BIST " in s or "ADC Channel" in s or
+                    (key_ch and key_ch in s.lower() and "mA" in s)):
+                bist_lines.append(s)
 
         relevant = [l for l in bist_lines if key_ch and key_ch in l.lower()] if key_ch else []
-
         return {
-            "result":     f"Power/ADC: {key_ch or 'unknown channel'} — "
-                          + (relevant[-1][:150] if relevant else "(no reading found)"),
+            "result": (f"Power/ADC: {key_ch or 'unknown channel'} — "
+                       + (relevant[-1][:150] if relevant else "(no reading found)")),
             "detail":     " || ".join((relevant or bist_lines)[-5:]),
             "confidence": "MED" if relevant else "LOW",
         }
@@ -464,6 +574,7 @@ def parse_uart_kis_extended(content: str, ec_lower: str) -> dict:
     for line in reversed(lines):
         if any(kw in line.lower() for kw in keywords):
             return {"result": line.strip()[:200], "detail": "", "confidence": "MED"}
+
     return {"result": "Need to check more", "detail": "", "confidence": "LOW"}
 
 
@@ -472,7 +583,14 @@ def parse_uart_kis_extended(content: str, ec_lower: str) -> dict:
 # ═══════════════════════════════════════════════════════════════════
 
 def find_log_paths(zip_path: str) -> dict:
-    """Tìm path của restore_host, smokey, uart_kis trong factory zip."""
+    """
+    Scan factory systemArchive zip, trả về path của từng log type.
+    {
+      "restore_host": "user/DCSD/restore_host_09-04-03_335.log",
+      "smokey":       "user/LogCollector/Molotov/Smokey.log",
+      "uart_kis":     "user/DutCommunication/uart_kis.log",
+    }
+    """
     found = {}
     with zipfile.ZipFile(zip_path) as z:
         for name in z.namelist():
@@ -486,8 +604,18 @@ def find_log_paths(zip_path: str) -> dict:
     return found
 
 
-def copy_and_rename_log(zip_path: str, log_path_in_zip: str, sn: str, result_label: str) -> str:
-    """Copy file log từ zip ra folder copy_log_file, đặt tên theo SN + kết quả."""
+def find_zip_by_sn(sn: str, folder: str) -> Optional[str]:
+    """Tìm file zip trong folder có tên chứa SN (case-insensitive)."""
+    sn_lower = sn.strip().lower()
+    for f in os.listdir(folder):
+        if f.lower().endswith(".zip") and sn_lower in f.lower():
+            return os.path.join(folder, f)
+    return None
+
+
+def copy_and_rename_log(zip_path: str, log_path_in_zip: str,
+                        sn: str, result_label: str) -> str:
+    """Copy file log từ zip ra folder copy_log_file, đặt tên {SN}_{result}.log."""
     output_dir = os.path.join(BASE_DIR, "copy_log_file")
     os.makedirs(output_dir, exist_ok=True)
     safe_label = re.sub(r'[\\/:*?"<>|]', "_", result_label)[:80]
@@ -496,15 +624,6 @@ def copy_and_rename_log(zip_path: str, log_path_in_zip: str, sn: str, result_lab
         with z.open(log_path_in_zip) as src, open(out_path, "wb") as dst:
             dst.write(src.read())
     return out_path
-
-
-def find_zip_by_sn(sn: str, folder: str) -> Optional[str]:
-    """Tìm file zip trong folder có tên chứa SN."""
-    sn_lower = sn.strip().lower()
-    for f in os.listdir(folder):
-        if f.lower().endswith(".zip") and sn_lower in f.lower():
-            return os.path.join(folder, f)
-    return None
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -530,6 +649,7 @@ NEEDED_COOKIES = {"acshd", "mop_session_id", "site", "dslang"}
 
 
 def create_session(raw_cookie: str) -> requests.Session:
+    """Parse cookie string từ browser → tạo requests.Session."""
     cookies = {}
     for item in raw_cookie.split(";"):
         item = item.strip()
@@ -547,7 +667,10 @@ def create_session(raw_cookie: str) -> requests.Session:
 
 
 def query_insight(session: requests.Session, sn: str) -> Dict:
-    """Query Insight → trả về dict SN, Station, ErrorCode, Value, Limits."""
+    """
+    Query Insight API cho 1 SN.
+    Trả về dict: SN, Station, ErrorCode, Value, LowerLimit, UpperLimit, InsightError
+    """
     payload = {
         "serialNumber": sn,
         "testSelectionValues": ["CELL-CAL"],
@@ -578,30 +701,33 @@ def query_insight(session: requests.Session, sn: str) -> Dict:
     ])).strip()
 
     return {
-        "SN":         sn,
-        "Station":    station,
-        "ErrorCode":  error_code,
-        "Value":      s.get("value", ""),
-        "LowerLimit": s.get("lower_limit", ""),
-        "UpperLimit": s.get("upper_limit", ""),
+        "SN":           sn,
+        "Station":      station,
+        "ErrorCode":    error_code,
+        "Value":        s.get("value", ""),
+        "LowerLimit":   s.get("lower_limit", ""),
+        "UpperLimit":   s.get("upper_limit", ""),
         "InsightError": "",
     }
 
 
 def download_log_zip(session: requests.Session, sn: str) -> str:
-    """Download zip log mới nhất từ portal → lưu vào DOWNLOAD_FOLDER."""
-    # Lấy qualifier
+    """
+    Download zip log mới nhất từ manufacturing portal.
+    Lưu vào DOWNLOAD_FOLDER, trả về filepath.
+    """
+    # Lấy qualifier từ highlight
     payload = {
         "serialNumber": sn,
         "testSelectionValues": ["CELL-CAL"],
         "headerAttributes": []
     }
-    r    = session.post(HIGHLIGHT_URL, headers=API_JSON_HEADERS, json=payload, timeout=30)
+    r = session.post(HIGHLIGHT_URL, headers=API_JSON_HEADERS, json=payload, timeout=30)
     r.raise_for_status()
-    blob = r.json().get("tests", {}).get("FIRST_FAILURES", [])[-1].get("blobData", [])
+    blob      = r.json().get("tests", {}).get("FIRST_FAILURES", [])[-1].get("blobData", [])
     qualifier = blob[0]["qualifier"]
 
-    # Lấy token
+    # Lấy download token
     r = session.post(
         DOWNLOAD_TOKEN_URL,
         headers=API_JSON_HEADERS,
@@ -613,7 +739,7 @@ def download_log_zip(session: requests.Session, sn: str) -> str:
     download_url = info["url"]
     token        = info["token"]
 
-    # Download
+    # Download file
     r = session.get(
         download_url,
         headers=DOWNLOAD_HEADERS,
@@ -640,7 +766,10 @@ def download_log_zip(session: requests.Session, sn: str) -> str:
 # ═══════════════════════════════════════════════════════════════════
 
 def get_routing(ec: str, station: str) -> Optional[Dict]:
-    """Trả về rule phù hợp, None nếu không có → Need to check more."""
+    """
+    Match EC + Station với EC_ROUTING table.
+    Trả về rule đầu tiên khớp, None nếu không có → "Need to check more".
+    """
     ec_lower      = ec.lower()
     station_upper = (station or "").upper()
 
@@ -659,17 +788,23 @@ def get_routing(ec: str, station: str) -> Optional[Dict]:
 # ═══════════════════════════════════════════════════════════════════
 
 def check_one_sn(zip_path: str, insight: Dict) -> Dict:
-    """Parse log từ zip + insight → trả về result dict đầy đủ."""
+    """
+    Nhận zip_path + insight dict → tìm log → parse tầng 1 + tầng 2 → trả về result dict.
+
+    Fallback chain khi log chính không có trong zip:
+      smokey       → restore_host → uart_kis
+      restore_host → uart_kis
+    """
     sn         = insight["SN"]
     station    = insight.get("Station", "")
     error_code = insight.get("ErrorCode", "")
     base       = {k: v for k, v in insight.items() if k != "InsightError"}
 
-    # PASS
+    # PASS từ Insight → không cần check log
     if error_code == "PASS":
         return {**base, "LogResult": "PASS", "Detail": "", "Confidence": ""}
 
-    # Tìm rule
+    # Tìm routing rule
     rule = get_routing(error_code, station)
     if rule is None:
         return {
@@ -679,17 +814,13 @@ def check_one_sn(zip_path: str, insight: Dict) -> Dict:
             "Confidence": "NONE",
         }
 
-    # Tìm log path trong zip
+    # Tìm log path trong zip — với fallback chain
     log_key  = rule["log"]
     paths    = find_log_paths(zip_path)
     log_path = paths.get(log_key)
 
-    # Fallback chain khi log không có trong zip:
-    #   smokey   → restore_host → uart_kis
-    #   restore_host → uart_kis
     if log_path is None:
-        FALLBACK = {"smokey": ["restore_host", "uart_kis"], "restore_host": ["uart_kis"]}
-        for fb_key in FALLBACK.get(log_key, []):
+        for fb_key in LOG_FALLBACK.get(log_key, []):
             fb_path = paths.get(fb_key)
             if fb_path:
                 log_path = fb_path
@@ -704,15 +835,16 @@ def check_one_sn(zip_path: str, insight: Dict) -> Dict:
             "Confidence": "NONE",
         }
 
-    # Đọc log
+    # Đọc log content
     with zipfile.ZipFile(zip_path) as z:
         content = z.read(log_path).decode("utf-8", errors="replace")
 
     # ── restore_host log ─────────────────────────────────────────
     if log_key == "restore_host":
         t1 = parse_dcsd_log(content, sn, log_path)
+
+        # PASS hoặc status=0
         if t1 is None or t1.status_code == "0":
-            # DFU PASS nhưng station là BURNIN → Molotov log không có → test bị interrupted
             if "burnin" in station.lower():
                 return {
                     **base, "LogFile": log_path,
@@ -733,13 +865,13 @@ def check_one_sn(zip_path: str, insight: Dict) -> Dict:
 
         return {
             **base,
-            "LogFile":         log_path,
-            "LogResult":       f"[{t1.status_code}] {t1.root_error}",
-            "Checkpoint":      t1.checkpoint,
-            "CheckpointName":  t2["checkpoint_name"],
-            "ElapsedSec":      t1.elapsed_sec,
-            "Detail":          "\n".join(detail_parts) if detail_parts else (t2["failure_line"] or ""),
-            "Confidence":      t2["detail_confidence"],
+            "LogFile":        log_path,
+            "LogResult":      f"[{t1.status_code}] {t1.root_error}",
+            "Checkpoint":     t1.checkpoint,
+            "CheckpointName": t2["checkpoint_name"],
+            "ElapsedSec":     t1.elapsed_sec,
+            "Detail":         "\n".join(detail_parts) if detail_parts else (t2["failure_line"] or ""),
+            "Confidence":     t2["detail_confidence"],
         }
 
     # ── Smokey log ───────────────────────────────────────────────
@@ -751,8 +883,13 @@ def check_one_sn(zip_path: str, insight: Dict) -> Dict:
         t2 = get_molotov_detail(content, t1.test_type)
 
         detail_parts = []
-        if t2["key_errors"]:
+
+        # bbrffe: ưu tiên missing_devices, rõ ràng hơn raw [ERR]
+        if t2["missing_devices"]:
+            detail_parts.append("Missing IC: " + ", ".join(t2["missing_devices"]))
+        elif t2["key_errors"]:
             detail_parts.append("Errors: " + " || ".join(t2["key_errors"][:5]))
+
         if t2["dfu_result"]:
             detail_parts.append("DFU: " + t2["dfu_result"])
 
@@ -768,7 +905,7 @@ def check_one_sn(zip_path: str, insight: Dict) -> Dict:
 
     # ── uart_kis log ─────────────────────────────────────────────
     elif log_key == "uart_kis":
-        parsed = parse_uart_kis_extended(content, error_code.lower())
+        parsed = parse_uart_kis(content, error_code.lower())
         return {
             **base,
             "LogFile":    log_path,
@@ -816,7 +953,7 @@ def main():
                 results.append(row)
                 continue
 
-            # 2. Tìm zip đã download, nếu chưa có thì download
+            # 2. Tìm zip đã có, nếu chưa thì download
             zip_path = find_zip_by_sn(sn, DOWNLOAD_FOLDER)
             if not zip_path:
                 print(f"  ↓ Downloading log...")
@@ -828,13 +965,15 @@ def main():
             # 3. Check log
             result = check_one_sn(zip_path, insight)
             row.update(result)
-            print(f"  LogResult : {str(row.get('LogResult',''))[:80]}")
-            print(f"  Confidence: {row.get('Confidence','')}")
+            print(f"  LogResult : {str(row.get('LogResult', ''))[:80]}")
+            print(f"  Confidence: {row.get('Confidence', '')}")
 
             # 4. Copy log fail ra folder riêng (bỏ qua nếu PASS)
             log_file = result.get("LogFile")
-            if log_file and result.get("LogResult") != "PASS":
-                copied = copy_and_rename_log(zip_path, log_file, sn, str(result.get("LogResult", "unknown")))
+            if log_file and result.get("LogResult") not in ("PASS", ""):
+                copied = copy_and_rename_log(
+                    zip_path, log_file, sn, str(result.get("LogResult", "unknown"))
+                )
                 print(f"  📋 Log copied: {os.path.basename(copied)}")
 
         except Exception as e:
